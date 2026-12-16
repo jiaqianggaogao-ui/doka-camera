@@ -24,6 +24,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,6 +46,9 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.FaceRetouchingNatural
+import androidx.compose.material.icons.filled.FlashAuto
+import androidx.compose.material.icons.filled.FlashOff
+import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.ShutterSpeed
@@ -56,6 +60,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -70,6 +75,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -92,6 +98,7 @@ import com.dokaai.camera.model.AppSettings
 import com.dokaai.camera.model.FilmPreset
 import com.dokaai.camera.model.GuidanceResult
 import com.dokaai.camera.model.MoveDirection
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.concurrent.Executors
@@ -122,6 +129,12 @@ fun CameraScreen(
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
 
     var lensFacing by remember { mutableIntStateOf(CameraSelector.LENS_FACING_BACK) }
+    var flashMode by remember { mutableIntStateOf(ImageCapture.FLASH_MODE_OFF) }
+    var zoomRatio by remember { mutableFloatStateOf(1.0f) }
+    var maxZoomRatio by remember { mutableFloatStateOf(5.0f) }
+    var minZoomRatio by remember { mutableFloatStateOf(1.0f) }
+    var focusTapPoint by remember { mutableStateOf<Offset?>(null) }
+
     var showSettings by remember { mutableStateOf(false) }
     var isCapturing by remember { mutableStateOf(false) }
     var isAnalyzingAi by remember { mutableStateOf(false) }
@@ -129,6 +142,8 @@ fun CameraScreen(
 
     var motionState by remember { mutableStateOf(DeviceMotionState()) }
     var faceBoxes by remember { mutableStateOf<List<NormalizedFaceBox>>(emptyList()) }
+    var frameAspect by remember { mutableFloatStateOf(3f / 4f) }
+
     var guidance by remember {
         mutableStateOf(
             GuidanceResult(
@@ -140,6 +155,7 @@ fun CameraScreen(
     }
 
     var lastAiCallMs by remember { mutableLongStateOf(0L) }
+    var lastFaceCallMs by remember { mutableLongStateOf(0L) }
     var lastAutoShootMs by remember { mutableLongStateOf(0L) }
     val aiBusy = remember { AtomicBoolean(false) }
     val faceBusy = remember { AtomicBoolean(false) }
@@ -148,6 +164,8 @@ fun CameraScreen(
     val latestMotion by rememberUpdatedState(motionState)
     val latestGuidance by rememberUpdatedState(guidance)
     val latestIsCapturing by rememberUpdatedState(isCapturing)
+    val latestShowSettings by rememberUpdatedState(showSettings)
+    val latestLensFacing by rememberUpdatedState(lensFacing)
 
     var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
     var cameraControl by remember { mutableStateOf<androidx.camera.core.CameraControl?>(null) }
@@ -155,6 +173,19 @@ fun CameraScreen(
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
         }
+    }
+
+    // Auto-clear focus ring after 1.1s
+    LaunchedEffect(focusTapPoint) {
+        if (focusTapPoint != null) {
+            delay(1100)
+            focusTapPoint = null
+        }
+    }
+
+    // Keep flashMode synced to ImageCapture
+    LaunchedEffect(flashMode, imageCapture) {
+        imageCapture?.flashMode = flashMode
     }
 
     // Sensor lifecycle
@@ -166,6 +197,12 @@ fun CameraScreen(
             voiceCoach.shutdown()
             cameraExecutor.shutdown()
         }
+    }
+
+    fun applyZoom(target: Float) {
+        val clamped = target.coerceIn(minZoomRatio, maxZoomRatio)
+        zoomRatio = clamped
+        cameraControl?.setZoomRatio(clamped)
     }
 
     fun triggerCapture(isAuto: Boolean) {
@@ -202,7 +239,8 @@ fun CameraScreen(
                                 whiteningStrength = latestSettings.whiteningStrength,
                                 exposureDelta = latestGuidance.exposureDelta,
                                 warmthDelta = latestGuidance.warmthDelta,
-                                saveOriginal = latestSettings.saveOriginal
+                                saveOriginal = latestSettings.saveOriginal,
+                                mirrorHorizontal = (latestLensFacing == CameraSelector.LENS_FACING_FRONT)
                             )
                             tempFile.delete()
                             onPhotoCaptured(processed)
@@ -239,6 +277,7 @@ fun CameraScreen(
 
             val capture = ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                .setFlashMode(flashMode)
                 .build()
             imageCapture = capture
 
@@ -249,20 +288,31 @@ fun CameraScreen(
             analyzer.setAnalyzer(cameraExecutor) { imageProxy ->
                 val now = System.currentTimeMillis()
                 val curSettings = latestSettings
+
+                // Pause all analysis while SettingsSheet is open
+                if (latestShowSettings) {
+                    imageProxy.close()
+                    return@setAnalyzer
+                }
+
                 val needAi = curSettings.aiGuideEnabled &&
                     curSettings.apiKey.isNotBlank() &&
                     !latestIsCapturing &&
                     (now - lastAiCallMs >= curSettings.analyzeIntervalMs) &&
                     aiBusy.compareAndSet(false, true)
 
-                val needFace = faceBusy.compareAndSet(false, true)
+                val needFace = (now - lastFaceCallMs >= 180L) &&
+                    faceBusy.compareAndSet(false, true)
 
                 if (!needAi && !needFace) {
                     imageProxy.close()
                     return@setAnalyzer
                 }
 
-                val uprightBitmap = imageProxyToUprightBitmap(imageProxy, lensFacing == CameraSelector.LENS_FACING_FRONT)
+                val uprightBitmap = imageProxyToUprightBitmap(
+                    imageProxy,
+                    lensFacing == CameraSelector.LENS_FACING_FRONT
+                )
                 imageProxy.close()
 
                 if (uprightBitmap == null) {
@@ -271,7 +321,10 @@ fun CameraScreen(
                     return@setAnalyzer
                 }
 
+                frameAspect = uprightBitmap.width.toFloat() / uprightBitmap.height.toFloat().coerceAtLeast(1f)
+
                 if (needFace) {
+                    lastFaceCallMs = now
                     scope.launch {
                         try {
                             val boxes = faceDetector.detectNormalizedFaces(uprightBitmap)
@@ -297,7 +350,7 @@ fun CameraScreen(
                             )
                             guidance = result
 
-                            if (curSettings.voiceEnabled && result.errorMessage == null) {
+                            if (curSettings.voiceEnabled && result.errorMessage == null && !latestShowSettings) {
                                 val spoken = if (result.poseTip.isNotBlank() && !result.readyToShoot) {
                                     "${result.tip}，${result.poseTip}"
                                 } else {
@@ -308,6 +361,7 @@ fun CameraScreen(
 
                             val nowAfter = System.currentTimeMillis()
                             val canAutoShoot = curSettings.autoShootEnabled &&
+                                !latestShowSettings &&
                                 result.readyToShoot &&
                                 latestMotion.isSteady &&
                                 !latestIsCapturing &&
@@ -336,6 +390,11 @@ fun CameraScreen(
                     analyzer
                 )
                 cameraControl = camera.cameraControl
+                val zoomState = camera.cameraInfo.zoomState.value
+                minZoomRatio = zoomState?.minZoomRatio ?: 1.0f
+                maxZoomRatio = (zoomState?.maxZoomRatio ?: 5.0f).coerceAtMost(8.0f)
+                zoomRatio = 1.0f.coerceIn(minZoomRatio, maxZoomRatio)
+                camera.cameraControl.setZoomRatio(zoomRatio)
             } catch (e: Exception) {
                 Toast.makeText(context, "相机启动失败：${e.localizedMessage}", Toast.LENGTH_SHORT).show()
             }
@@ -347,13 +406,21 @@ fun CameraScreen(
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        // 1. Live CameraX Preview
+        // 1. Live CameraX Preview with Tap-to-Focus & Pinch-to-Zoom
         AndroidView(
             factory = { previewView },
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(Unit) {
+                    detectTransformGestures { _, _, zoomChange, _ ->
+                        if (zoomChange != 1f) {
+                            applyZoom(zoomRatio * zoomChange)
+                        }
+                    }
+                }
+                .pointerInput(Unit) {
                     detectTapGestures { offset ->
+                        focusTapPoint = offset
                         val point = previewView.meteringPointFactory.createPoint(offset.x, offset.y)
                         val action = FocusMeteringAction.Builder(point).build()
                         cameraControl?.startFocusAndMetering(action)
@@ -361,7 +428,7 @@ fun CameraScreen(
                 }
         )
 
-        // 2. Viewfinder Overlays (Rule-of-thirds grid, Face boxes, Electronic Level)
+        // 2. Viewfinder Overlays (Rule-of-thirds grid, FILL_CENTER-mapped Face boxes, Focus Ring, Electronic Level)
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
             val h = size.height
@@ -375,31 +442,51 @@ fun CameraScreen(
                 drawLine(gridColor, Offset(0f, h * 2f / 3f), Offset(w, h * 2f / 3f), strokeWidth = 1f)
             }
 
-            // Face tracking corner brackets
+            // Compute exact FILL_CENTER transform from camera frame aspect to view size
+            val viewAspect = w / h.coerceAtLeast(1f)
+            val drawnW: Float
+            val drawnH: Float
+            if (frameAspect > viewAspect) {
+                drawnH = h
+                drawnW = h * frameAspect
+            } else {
+                drawnW = w
+                drawnH = w / frameAspect.coerceAtLeast(0.1f)
+            }
+            val offsetX = (w - drawnW) / 2f
+            val offsetY = (h - drawnH) / 2f
+
+            // Face tracking corner brackets (pixel-accurate on 20:9 Xiaomi screens)
             faceBoxes.forEach { box ->
-                val l = box.left * w
-                val t = box.top * h
-                val r = box.right * w
-                val b = box.bottom * h
+                val l = offsetX + box.left * drawnW
+                val t = offsetY + box.top * drawnH
+                val r = offsetX + box.right * drawnW
+                val b = offsetY + box.bottom * drawnH
                 val corner = ((r - l) * 0.22f).coerceIn(14f, 40f)
                 val color = if (guidance.readyToShoot) DokaGreen else DokaGold
                 val sw = 3.5f
 
-                // Top-left
                 drawLine(color, Offset(l, t), Offset(l + corner, t), sw, StrokeCap.Round)
                 drawLine(color, Offset(l, t), Offset(l, t + corner), sw, StrokeCap.Round)
-                // Top-right
                 drawLine(color, Offset(r, t), Offset(r - corner, t), sw, StrokeCap.Round)
                 drawLine(color, Offset(r, t), Offset(r, t + corner), sw, StrokeCap.Round)
-                // Bottom-left
                 drawLine(color, Offset(l, b), Offset(l + corner, b), sw, StrokeCap.Round)
                 drawLine(color, Offset(l, b), Offset(l, b - corner), sw, StrokeCap.Round)
-                // Bottom-right
                 drawLine(color, Offset(r, b), Offset(r - corner, b), sw, StrokeCap.Round)
                 drawLine(color, Offset(r, b), Offset(r, b - corner), sw, StrokeCap.Round)
             }
 
-            // Center Electronic Level Bar (Doka-style)
+            // Tap-to-focus ring
+            focusTapPoint?.let { pt ->
+                drawCircle(
+                    color = DokaGold,
+                    radius = 44f,
+                    center = pt,
+                    style = Stroke(width = 3f)
+                )
+            }
+
+            // Center Electronic Level Bar
             val cx = w / 2f
             val cy = h * 0.50f
             val barHalf = 46f
@@ -414,7 +501,6 @@ fun CameraScreen(
                 strokeWidth = if (motionState.isLevel) 4f else 2.5f,
                 cap = StrokeCap.Round
             )
-            // Center reference ticks
             drawLine(Color.White.copy(alpha = 0.45f), Offset(cx - barHalf - 16f, cy), Offset(cx - barHalf - 6f, cy), 2f)
             drawLine(Color.White.copy(alpha = 0.45f), Offset(cx + barHalf + 6f, cy), Offset(cx + barHalf + 16f, cy), 2f)
         }
@@ -441,7 +527,7 @@ fun CameraScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     TopPillToggle(
                         label = "AI指导",
                         active = settings.aiGuideEnabled,
@@ -457,10 +543,36 @@ fun CameraScreen(
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    // Flash Mode Button
+                    IconButton(
+                        onClick = {
+                            flashMode = when (flashMode) {
+                                ImageCapture.FLASH_MODE_OFF -> ImageCapture.FLASH_MODE_AUTO
+                                ImageCapture.FLASH_MODE_AUTO -> ImageCapture.FLASH_MODE_ON
+                                else -> ImageCapture.FLASH_MODE_OFF
+                            }
+                        },
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(GlassBg)
+                    ) {
+                        Icon(
+                            imageVector = when (flashMode) {
+                                ImageCapture.FLASH_MODE_ON -> Icons.Default.FlashOn
+                                ImageCapture.FLASH_MODE_AUTO -> Icons.Default.FlashAuto
+                                else -> Icons.Default.FlashOff
+                            },
+                            contentDescription = "闪光灯",
+                            tint = if (flashMode == ImageCapture.FLASH_MODE_OFF) Color.White else DokaGold,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+
                     IconButton(
                         onClick = { onUpdateSettings(settings.copy(voiceEnabled = !settings.voiceEnabled)) },
                         modifier = Modifier
-                            .size(38.dp)
+                            .size(36.dp)
                             .clip(CircleShape)
                             .background(GlassBg)
                     ) {
@@ -468,7 +580,7 @@ fun CameraScreen(
                             imageVector = if (settings.voiceEnabled) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
                             contentDescription = "语音提示开关",
                             tint = if (settings.voiceEnabled) DokaGold else Color.White,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(19.dp)
                         )
                     }
 
@@ -481,7 +593,7 @@ fun CameraScreen(
                             }
                         },
                         modifier = Modifier
-                            .size(38.dp)
+                            .size(36.dp)
                             .clip(CircleShape)
                             .background(GlassBg)
                     ) {
@@ -489,14 +601,14 @@ fun CameraScreen(
                             imageVector = Icons.Default.Cameraswitch,
                             contentDescription = "切换前后镜头",
                             tint = Color.White,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(19.dp)
                         )
                     }
 
                     IconButton(
                         onClick = { showSettings = true },
                         modifier = Modifier
-                            .size(38.dp)
+                            .size(36.dp)
                             .clip(CircleShape)
                             .background(GlassBg)
                     ) {
@@ -504,7 +616,7 @@ fun CameraScreen(
                             imageVector = Icons.Default.Settings,
                             contentDescription = "设置",
                             tint = Color.White,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(19.dp)
                         )
                     }
                 }
@@ -599,8 +711,21 @@ fun CameraScreen(
                             "胶片：${settings.selectedFilm.displayName}"
                         }
                         Text(text = activeFilmName, color = Color(0xFFB5B5C0), fontSize = 11.sp)
+
+                        val pitchHint = when {
+                            motionState.pitchDegrees >= 4f -> "仰拍"
+                            motionState.pitchDegrees <= -8f -> "俯拍"
+                            else -> "平拍"
+                        }
+                        val statusText = if (!motionState.isSteady) {
+                            "请拿稳手机"
+                        } else if (motionState.isLevel) {
+                            "$pitchHint · 水平对齐"
+                        } else {
+                            "$pitchHint · 倾斜 ${"%.0f".format(motionState.rollDegrees)}°"
+                        }
                         Text(
-                            text = if (!motionState.isSteady) "请拿稳手机" else if (motionState.isLevel) "水平已对齐" else "微调水平 ${"%.0f".format(motionState.rollDegrees)}°",
+                            text = statusText,
                             color = if (motionState.isLevel && motionState.isSteady) DokaGreen else Color(0xFFB5B5C0),
                             fontSize = 11.sp
                         )
@@ -609,148 +734,190 @@ fun CameraScreen(
             }
         }
 
-        // 4. Bottom Controls (Film strip + Shutter + Gallery + Beauty quick-toggle)
+        // 4. Bottom Controls (Zoom Pill + Film Strip + Shutter + Gallery + Beauty)
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .background(Color(0xCC0D0D10))
-                .padding(top = 12.dp, bottom = 30.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Film Preset Quick Strip
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                FilmPreset.entries.forEach { preset ->
-                    val selected = settings.selectedFilm == preset
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(20.dp))
-                            .background(if (selected) DokaGold else Color(0xFF23232A))
-                            .clickable { onUpdateSettings(settings.copy(selectedFilm = preset)) }
-                            .padding(horizontal = 12.dp, vertical = 6.dp)
-                    ) {
-                        Text(
-                            text = preset.displayName,
-                            color = if (selected) Color.Black else Color.White,
-                            fontSize = 12.sp,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
-                        )
+            // Quick 1x / 2x Portrait Focal Length Selector (above bottom bar)
+            if (lensFacing == CameraSelector.LENS_FACING_BACK && maxZoomRatio >= 2f) {
+                Row(
+                    modifier = Modifier
+                        .padding(bottom = 10.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(GlassBg)
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val zoomStops = buildList {
+                        if (minZoomRatio <= 0.7f) add(minZoomRatio to "0.6x")
+                        add(1.0f to "1x")
+                        add(2.0f to "2x人像")
+                    }
+                    zoomStops.forEach { (ratio, label) ->
+                        val isActive = kotlin.math.abs(zoomRatio - ratio) < 0.25f
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (isActive) DokaGold else Color.Transparent)
+                                .clickable { applyZoom(ratio) }
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (isActive) Color.Black else Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal
+                            )
+                        }
                     }
                 }
             }
 
-            // Shutter Row
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 32.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                    .background(Color(0xCC0D0D10))
+                    .padding(top = 12.dp, bottom = 30.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                // Last Photo Thumbnail
-                Box(
+                // Film Preset Quick Strip
+                Row(
                     modifier = Modifier
-                        .size(52.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color(0xFF23232A))
-                        .border(1.dp, Color(0xFF3E3E48), RoundedCornerShape(12.dp))
-                        .clickable(enabled = lastPhoto != null) { onOpenPreview() },
-                    contentAlignment = Alignment.Center
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (lastPhoto != null) {
-                        Image(
-                            bitmap = lastPhoto.enhancedBitmap.asImageBitmap(),
-                            contentDescription = "最新成片",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Default.PhotoLibrary,
-                            contentDescription = "暂无照片",
-                            tint = Color(0xFF7A7A86)
-                        )
+                    FilmPreset.entries.forEach { preset ->
+                        val selected = settings.selectedFilm == preset
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(if (selected) DokaGold else Color(0xFF23232A))
+                                .clickable { onUpdateSettings(settings.copy(selectedFilm = preset)) }
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = preset.displayName,
+                                color = if (selected) Color.Black else Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                            )
+                        }
                     }
                 }
 
-                // Doka-style Tactile Shutter Button
-                val ringColor = if (guidance.readyToShoot) DokaGreen else DokaGold
-                Box(
+                // Shutter Row
+                Row(
                     modifier = Modifier
-                        .size(76.dp)
-                        .clip(CircleShape)
-                        .border(4.dp, ringColor, CircleShape)
-                        .clickable(enabled = !isCapturing) { triggerCapture(isAuto = false) }
-                        .padding(7.dp),
-                    contentAlignment = Alignment.Center
+                        .fillMaxWidth()
+                        .padding(horizontal = 32.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
+                    // Last Photo Thumbnail
                     Box(
                         modifier = Modifier
-                            .fillMaxSize()
-                            .clip(CircleShape)
-                            .background(Color.White),
+                            .size(52.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF23232A))
+                            .border(1.dp, Color(0xFF3E3E48), RoundedCornerShape(12.dp))
+                            .clickable(enabled = lastPhoto != null) { onOpenPreview() },
                         contentAlignment = Alignment.Center
                     ) {
-                        if (isCapturing) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(26.dp),
-                                color = Color.Black,
-                                strokeWidth = 3.dp
+                        if (lastPhoto != null) {
+                            Image(
+                                bitmap = lastPhoto.enhancedBitmap.asImageBitmap(),
+                                contentDescription = "最新成片",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.PhotoLibrary,
+                                contentDescription = "暂无照片",
+                                tint = Color(0xFF7A7A86)
                             )
                         }
                     }
-                }
 
-                // Quick Beauty Level Cycle Button
-                Column(
-                    modifier = Modifier
-                        .width(52.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(if (settings.beautyStrength > 0.05f) DokaGold.copy(alpha = 0.2f) else Color(0xFF23232A))
-                        .border(
-                            1.dp,
-                            if (settings.beautyStrength > 0.05f) DokaGold else Color(0xFF3E3E48),
-                            RoundedCornerShape(12.dp)
-                        )
-                        .clickable {
-                            val nextBeauty = when {
-                                settings.beautyStrength < 0.2f -> 0.45f
-                                settings.beautyStrength < 0.65f -> 0.78f
-                                else -> 0f
-                            }
-                            val nextWhiten = if (nextBeauty == 0f) 0f else (nextBeauty * 0.55f)
-                            onUpdateSettings(
-                                settings.copy(
-                                    beautyStrength = nextBeauty,
-                                    whiteningStrength = nextWhiten
+                    // Doka-style Tactile Shutter Button
+                    val ringColor = if (guidance.readyToShoot) DokaGreen else DokaGold
+                    Box(
+                        modifier = Modifier
+                            .size(76.dp)
+                            .clip(CircleShape)
+                            .border(4.dp, ringColor, CircleShape)
+                            .clickable(enabled = !isCapturing) { triggerCapture(isAuto = false) }
+                            .padding(7.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(CircleShape)
+                                .background(Color.White),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (isCapturing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(26.dp),
+                                    color = Color.Black,
+                                    strokeWidth = 3.dp
                                 )
-                            )
+                            }
                         }
-                        .padding(vertical = 6.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.FaceRetouchingNatural,
-                        contentDescription = "美颜档位",
-                        tint = if (settings.beautyStrength > 0.05f) DokaGold else Color(0xFF9E9EA8),
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = when {
-                            settings.beautyStrength < 0.05f -> "关"
-                            settings.beautyStrength < 0.65f -> "自然"
-                            else -> "精致"
-                        },
-                        color = Color.White,
-                        fontSize = 10.sp
-                    )
+                    }
+
+                    // Quick Beauty Level Cycle Button
+                    Column(
+                        modifier = Modifier
+                            .width(52.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (settings.beautyStrength > 0.05f) DokaGold.copy(alpha = 0.2f) else Color(0xFF23232A))
+                            .border(
+                                1.dp,
+                                if (settings.beautyStrength > 0.05f) DokaGold else Color(0xFF3E3E48),
+                                RoundedCornerShape(12.dp)
+                            )
+                            .clickable {
+                                val nextBeauty = when {
+                                    settings.beautyStrength < 0.2f -> 0.45f
+                                    settings.beautyStrength < 0.65f -> 0.78f
+                                    else -> 0f
+                                }
+                                val nextWhiten = if (nextBeauty == 0f) 0f else (nextBeauty * 0.55f)
+                                onUpdateSettings(
+                                    settings.copy(
+                                        beautyStrength = nextBeauty,
+                                        whiteningStrength = nextWhiten
+                                    )
+                                )
+                            }
+                            .padding(vertical = 6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.FaceRetouchingNatural,
+                            contentDescription = "美颜档位",
+                            tint = if (settings.beautyStrength > 0.05f) DokaGold else Color(0xFF9E9EA8),
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = when {
+                                settings.beautyStrength < 0.05f -> "关"
+                                settings.beautyStrength < 0.65f -> "自然"
+                                else -> "精致"
+                            },
+                            color = Color.White,
+                            fontSize = 10.sp
+                        )
+                    }
                 }
             }
         }

@@ -71,6 +71,12 @@ object BeautyEngine {
                 face.getLandmark(FaceLandmark.MOUTH_BOTTOM)?.position?.let {
                     add(ProtectedZone(it.x - roi.left, it.y - roi.top, mouthRadius))
                 }
+                face.getLandmark(FaceLandmark.MOUTH_LEFT)?.position?.let {
+                    add(ProtectedZone(it.x - roi.left, it.y - roi.top, mouthRadius * 0.75f))
+                }
+                face.getLandmark(FaceLandmark.MOUTH_RIGHT)?.position?.let {
+                    add(ProtectedZone(it.x - roi.left, it.y - roi.top, mouthRadius * 0.75f))
+                }
             }
 
             val cx = (box.exactCenterX() - roi.left)
@@ -172,9 +178,9 @@ object BeautyEngine {
             else -> ((134f - cb) / 10f).coerceIn(0f, 1f)
         }
         val crScore = when {
-            cr in 135f..172f -> 1f
-            cr < 135f -> ((cr - 125f) / 10f).coerceIn(0f, 1f)
-            else -> ((184f - cr) / 12f).coerceIn(0f, 1f)
+            cr in 134f..178f -> 1f
+            cr < 134f -> ((cr - 124f) / 10f).coerceIn(0f, 1f)
+            else -> ((190f - cr) / 12f).coerceIn(0f, 1f)
         }
         return cbScore * crScore
     }

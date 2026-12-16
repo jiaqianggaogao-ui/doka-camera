@@ -42,9 +42,10 @@ class PhotoProcessor(
         whiteningStrength: Float,
         exposureDelta: Float,
         warmthDelta: Float,
-        saveOriginal: Boolean
+        saveOriginal: Boolean,
+        mirrorHorizontal: Boolean = false
     ): ProcessedPhoto = withContext(Dispatchers.Default) {
-        val original = decodeRotatedBitmap(tempFile, maxDim = 2400)
+        val original = decodeRotatedBitmap(tempFile, maxDim = 2048, mirrorHorizontal = mirrorHorizontal)
         if (saveOriginal) {
             saveBitmapToGallery(original, suffix = "RAW")
         }
@@ -136,7 +137,7 @@ class PhotoProcessor(
         }
     }
 
-    private fun decodeRotatedBitmap(file: File, maxDim: Int): Bitmap {
+    private fun decodeRotatedBitmap(file: File, maxDim: Int, mirrorHorizontal: Boolean): Bitmap {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
         val longest = maxOf(bounds.outWidth, bounds.outHeight)
@@ -160,8 +161,11 @@ class PhotoProcessor(
             ExifInterface.ORIENTATION_ROTATE_270 -> 270f
             else -> 0f
         }
-        if (degrees == 0f) return decoded
-        val matrix = Matrix().apply { postRotate(degrees) }
+        if (degrees == 0f && !mirrorHorizontal) return decoded
+        val matrix = Matrix().apply {
+            if (degrees != 0f) postRotate(degrees)
+            if (mirrorHorizontal) postScale(-1f, 1f)
+        }
         val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
         if (rotated !== decoded) decoded.recycle()
         return rotated
