@@ -3,7 +3,9 @@ package com.dokaai.camera
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -14,7 +16,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -46,6 +50,8 @@ import com.dokaai.camera.ui.PreviewScreen
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Keep screen awake while framing photos
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         enableEdgeToEdge()
         setContent {
             MaterialTheme(
@@ -98,11 +104,18 @@ private fun DokaAiApp() {
     var lastPhoto by remember { mutableStateOf<ProcessedPhoto?>(null) }
     var inPreview by remember { mutableStateOf(false) }
 
+    // System back gesture in PreviewScreen returns to CameraScreen instead of exiting app
+    BackHandler(enabled = inPreview) {
+        inPreview = false
+    }
+
     if (!hasCameraPermission) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
+                .statusBarsPadding()
+                .navigationBarsPadding()
                 .padding(32.dp),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally

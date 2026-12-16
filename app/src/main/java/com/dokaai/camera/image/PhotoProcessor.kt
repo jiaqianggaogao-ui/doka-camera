@@ -12,6 +12,7 @@ import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
 import com.dokaai.camera.camera.FaceDetectorHelper
 import com.dokaai.camera.model.FilmPreset
+import com.google.mlkit.vision.face.Face
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -22,6 +23,7 @@ import java.util.Locale
 data class ProcessedPhoto(
     val originalBitmap: Bitmap,
     val enhancedBitmap: Bitmap,
+    val detectedFaces: List<Face>,
     val appliedFilm: FilmPreset,
     val beautyStrength: Float,
     val whiteningStrength: Float,
@@ -46,6 +48,8 @@ class PhotoProcessor(
         mirrorHorizontal: Boolean = false
     ): ProcessedPhoto = withContext(Dispatchers.Default) {
         val original = decodeRotatedBitmap(tempFile, maxDim = 2048, mirrorHorizontal = mirrorHorizontal)
+            ?: throw IllegalStateException("图片解码失败")
+
         if (saveOriginal) {
             saveBitmapToGallery(original, suffix = "RAW")
         }
@@ -72,6 +76,7 @@ class PhotoProcessor(
         ProcessedPhoto(
             originalBitmap = original,
             enhancedBitmap = enhanced,
+            detectedFaces = faces,
             appliedFilm = filmPreset,
             beautyStrength = beautyStrength,
             whiteningStrength = whiteningStrength,
@@ -83,16 +88,16 @@ class PhotoProcessor(
 
     suspend fun reprocessBitmap(
         original: Bitmap,
+        cachedFaces: List<Face>,
         filmPreset: FilmPreset,
         beautyStrength: Float,
         whiteningStrength: Float,
         exposureDelta: Float,
         warmthDelta: Float
     ): Bitmap = withContext(Dispatchers.Default) {
-        val faces = faceDetector.detectFacesForBeauty(original)
         val beautified = BeautyEngine.applyBeauty(
             source = original,
-            faces = faces,
+            faces = cachedFaces,
             smoothStrength = beautyStrength,
             whiteningStrength = whiteningStrength
         )
@@ -133,14 +138,17 @@ class PhotoProcessor(
             }
             uri
         } catch (_: Exception) {
+            runCatching { resolver.delete(uri, null, null) }
             null
         }
     }
 
-    private fun decodeRotatedBitmap(file: File, maxDim: Int, mirrorHorizontal: Boolean): Bitmap {
+    private fun decodeRotatedBitmap(file: File, maxDim: Int, mirrorHorizontal: Boolean): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
         val longest = maxOf(bounds.outWidth, bounds.outHeight)
+        if (longest <= 0) return null
+
         var sampleSize = 1
         while (longest / (sampleSize * 2) >= maxDim) {
             sampleSize *= 2
@@ -149,25 +157,55 @@ class PhotoProcessor(
             inSampleSize = sampleSize
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
-        val decoded = BitmapFactory.decodeFile(file.absolutePath, opts)
+        val decoded = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return null
         val exif = ExifInterface(file.absolutePath)
         val orientation = exif.getAttributeInt(
             ExifInterface.TAG_ORIENTATION,
             ExifInterface.ORIENTATION_NORMAL
         )
-        val degrees = when (orientation) {
-            ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
-            else -> 0f
+
+        val matrix = Matrix()
+        var needsTransform = false
+        when (orientation) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> {
+                matrix.postScale(-1f, 1f)
+                needsTransform = true
+            }
+            ExifInterface.ORIENTATION_ROTATE_180 -> {
+                matrix.postRotate(180f)
+                needsTransform = true
+            }
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> {
+                matrix.postScale(1f, -1f)
+                needsTransform = true
+            }
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+                needsTransform = true
+            }
+            ExifInterface.ORIENTATION_ROTATE_90 -> {
+                matrix.postRotate(90f)
+                needsTransform = true
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+                needsTransform = true
+            }
+            ExifInterface.ORIENTATION_ROTATE_270 -> {
+                matrix.postRotate(270f)
+                needsTransform = true
+            }
         }
-        if (degrees == 0f && !mirrorHorizontal) return decoded
-        val matrix = Matrix().apply {
-            if (degrees != 0f) postRotate(degrees)
-            if (mirrorHorizontal) postScale(-1f, 1f)
+        if (mirrorHorizontal) {
+            matrix.postScale(-1f, 1f)
+            needsTransform = true
         }
-        val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
-        if (rotated !== decoded) decoded.recycle()
-        return rotated
+        if (!needsTransform) return decoded
+
+        val transformed = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+        if (transformed !== decoded) decoded.recycle()
+        return transformed
     }
 }

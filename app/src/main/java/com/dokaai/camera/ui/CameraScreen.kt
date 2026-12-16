@@ -36,8 +36,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -88,6 +90,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.dokaai.camera.ai.DeepSeekClient
 import com.dokaai.camera.ai.VoiceCoach
@@ -106,12 +110,19 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 
 private val DokaGold = Color(0xFFF5B841)
 private val DokaGreen = Color(0xFF4ADE80)
 private val GlassBg = Color(0xB8111116)
+
+private data class FaceOverlayState(
+    val boxes: List<NormalizedFaceBox> = emptyList(),
+    val surfaceRotation: Int = Surface.ROTATION_0,
+    val isFrontCamera: Boolean = false
+)
 
 @Composable
 fun CameraScreen(
@@ -144,7 +155,7 @@ fun CameraScreen(
     var flashFeedback by remember { mutableStateOf(false) }
 
     var motionState by remember { mutableStateOf(DeviceMotionState()) }
-    var faceBoxes by remember { mutableStateOf<List<NormalizedFaceBox>>(emptyList()) }
+    var faceOverlay by remember { mutableStateOf(FaceOverlayState()) }
     var frameAspect by remember { mutableFloatStateOf(3f / 4f) }
 
     var guidance by remember {
@@ -197,17 +208,38 @@ fun CameraScreen(
         imageCapture?.flashMode = flashMode
     }
 
+    // Silence voice immediately when user disables voice toggle
+    LaunchedEffect(settings.voiceEnabled) {
+        if (!settings.voiceEnabled) {
+            voiceCoach.stop()
+        }
+    }
+
     // Seamlessly update capture & analysis rotation when user rotates phone to landscape/portrait
     LaunchedEffect(motionState.surfaceRotation, imageCapture, imageAnalysis) {
         imageCapture?.targetRotation = motionState.surfaceRotation
         imageAnalysis?.targetRotation = motionState.surfaceRotation
     }
 
-    // Sensor lifecycle
-    DisposableEffect(Unit) {
+    // Lifecycle-aware sensor & TTS management (stops cleanly on background / lock screen)
+    DisposableEffect(lifecycleOwner) {
         val sensorHelper = SensorHelper(context) { state -> motionState = state }
-        sensorHelper.start()
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> sensorHelper.start()
+                Lifecycle.Event.ON_PAUSE -> {
+                    sensorHelper.stop()
+                    voiceCoach.stop()
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            sensorHelper.start()
+        }
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             sensorHelper.stop()
             voiceCoach.shutdown()
             cameraExecutor.shutdown()
@@ -259,12 +291,14 @@ fun CameraScreen(
                             )
                             tempFile.delete()
                             onPhotoCaptured(processed)
+                            val prefix = if (isAuto) "AI自动拍摄 · " else ""
                             Toast.makeText(
                                 context,
-                                "已保存美颜+${activeFilm.displayName}成片",
+                                "${prefix}已保存美颜+${activeFilm.displayName}成片",
                                 Toast.LENGTH_SHORT
                             ).show()
                         } catch (e: Exception) {
+                            tempFile.delete()
                             Toast.makeText(context, "成片处理失败：${e.localizedMessage}", Toast.LENGTH_SHORT).show()
                         } finally {
                             isCapturing = false
@@ -273,6 +307,7 @@ fun CameraScreen(
                 }
 
                 override fun onError(exception: ImageCaptureException) {
+                    tempFile.delete()
                     flashFeedback = false
                     isCapturing = false
                     Toast.makeText(context, "拍照失败：${exception.message}", Toast.LENGTH_SHORT).show()
@@ -293,6 +328,7 @@ fun CameraScreen(
             val capture = ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                 .setFlashMode(flashMode)
+                .setTargetRotation(latestMotion.surfaceRotation)
                 .build()
             imageCapture = capture
 
@@ -318,7 +354,8 @@ fun CameraScreen(
                     (now - lastAiCallMs >= curSettings.analyzeIntervalMs) &&
                     aiBusy.compareAndSet(false, true)
 
-                val needFace = (now - lastFaceCallMs >= 180L) &&
+                val needFace = !needAi &&
+                    (now - lastFaceCallMs >= 180L) &&
                     faceBusy.compareAndSet(false, true)
 
                 if (!needAi && !needFace) {
@@ -326,10 +363,9 @@ fun CameraScreen(
                     return@setAnalyzer
                 }
 
-                val uprightBitmap = imageProxyToUprightBitmap(
-                    imageProxy,
-                    lensFacing == CameraSelector.LENS_FACING_FRONT
-                )
+                val frameSurfaceRot = analyzer.targetRotation
+                val isFront = (latestLensFacing == CameraSelector.LENS_FACING_FRONT)
+                val uprightBitmap = imageProxyToUprightBitmap(imageProxy, isFront)
                 imageProxy.close()
 
                 if (uprightBitmap == null) {
@@ -347,7 +383,11 @@ fun CameraScreen(
                     scope.launch {
                         try {
                             val boxes = faceDetector.detectNormalizedFaces(uprightBitmap)
-                            faceBoxes = boxes
+                            faceOverlay = FaceOverlayState(
+                                boxes = boxes,
+                                surfaceRotation = frameSurfaceRot,
+                                isFrontCamera = isFront
+                            )
                         } finally {
                             faceBusy.set(false)
                         }
@@ -356,16 +396,26 @@ fun CameraScreen(
 
                 if (needAi) {
                     lastAiCallMs = now
+                    lastFaceCallMs = now
                     isAnalyzingAi = true
                     scope.launch {
                         try {
+                            // Detect faces on THIS exact frame first so AI receives 100% synced geometry
+                            val syncedFaces = faceDetector.detectNormalizedFaces(uprightBitmap)
+                            faceOverlay = FaceOverlayState(
+                                boxes = syncedFaces,
+                                surfaceRotation = frameSurfaceRot,
+                                isFrontCamera = isFront
+                            )
+
+                            val motionSnapshot = latestMotion
                             val result = deepSeekClient.analyzeFrame(
                                 frameBitmap = uprightBitmap,
                                 settings = curSettings,
-                                rollDegrees = latestMotion.rollDegrees,
-                                pitchDegrees = latestMotion.pitchDegrees,
-                                isLandscape = latestMotion.isLandscape,
-                                faces = faceBoxes,
+                                rollDegrees = motionSnapshot.rollDegrees,
+                                pitchDegrees = motionSnapshot.pitchDegrees,
+                                isLandscape = (frameSurfaceRot == Surface.ROTATION_90 || frameSurfaceRot == Surface.ROTATION_270),
+                                faces = syncedFaces,
                                 previousTip = if (latestGuidance.errorMessage == null) latestGuidance.tip else ""
                             )
                             guidance = result
@@ -448,7 +498,7 @@ fun CameraScreen(
                 }
         )
 
-        // 2. Viewfinder Overlays (Rule-of-thirds grid, FILL_CENTER-mapped Face boxes, Focus Ring, Electronic Level)
+        // 2. Viewfinder Overlays (Rule-of-thirds grid, accurate Face boxes, Focus Ring, Electronic Level)
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
             val h = size.height
@@ -476,9 +526,14 @@ fun CameraScreen(
             val offsetX = (w - drawnW) / 2f
             val offsetY = (h - drawnH) / 2f
 
-            // Face tracking corner brackets (accurate in both portrait and landscape)
-            faceBoxes.forEach { rawBox ->
-                val mapped = mapFaceBoxToPortraitDisplay(rawBox, motionState.surfaceRotation)
+            // Face tracking corner brackets using the exact rotation & lens that detected them
+            val overlay = faceOverlay
+            overlay.boxes.forEach { rawBox ->
+                val mapped = mapFaceBoxToPortraitDisplay(
+                    rawBox,
+                    overlay.surfaceRotation,
+                    overlay.isFrontCamera
+                )
                 val l = offsetX + mapped.left * drawnW
                 val t = offsetY + mapped.top * drawnH
                 val r = offsetX + mapped.right * drawnW
@@ -507,13 +562,13 @@ fun CameraScreen(
                 )
             }
 
-            // Center Electronic Level Bar (rotates seamlessly with portrait/landscape!)
+            // Center Electronic Level Bar (tracks real-world horizon accurately in both portrait & landscape)
             val cx = w / 2f
             val cy = h * 0.50f
             val barHalf = 46f
             val levelColor = if (motionState.isLevel) DokaGreen else Color.White.copy(alpha = 0.65f)
             val baseRad = Math.toRadians(uiAngle.toDouble())
-            val rad = Math.toRadians((uiAngle - motionState.rollDegrees).toDouble())
+            val rad = Math.toRadians((uiAngle + motionState.rollDegrees).toDouble())
             val dx = (cos(rad) * barHalf).toFloat()
             val dy = (sin(rad) * barHalf).toFloat()
             drawLine(
@@ -540,12 +595,13 @@ fun CameraScreen(
             )
         }
 
-        // 3. Top Toolbar + Floating AI Guidance Card
+        // 3. Top Toolbar + Floating AI Guidance Card (respects Xiaomi status bar & punch hole)
         Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
-                .padding(top = 38.dp, start = 14.dp, end = 14.dp),
+                .statusBarsPadding()
+                .padding(top = 8.dp, start = 14.dp, end = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
@@ -569,7 +625,6 @@ fun CameraScreen(
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    // Flash Mode Button
                     IconButton(
                         onClick = {
                             flashMode = when (flashMode) {
@@ -749,7 +804,7 @@ fun CameraScreen(
                         } else if (motionState.isLevel) {
                             "$orientHint · $pitchHint · 水平对齐"
                         } else {
-                            "$orientHint · $pitchHint · 倾斜 ${"%.0f".format(motionState.rollDegrees)}°"
+                            "$orientHint · $pitchHint · 倾斜 ${"%.0f".format(abs(motionState.rollDegrees))}°"
                         }
                         Text(
                             text = statusText,
@@ -768,8 +823,15 @@ fun CameraScreen(
                 .fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Quick 1x / 2x Portrait Focal Length Selector (above bottom bar)
+            // Quick Focal Length Selector + live zoom indicator
             if (lensFacing == CameraSelector.LENS_FACING_BACK && maxZoomRatio >= 2f) {
+                val zoomStops = buildList {
+                    if (minZoomRatio <= 0.7f) add(minZoomRatio to "0.6x")
+                    add(1.0f to "1x")
+                    add(2.0f to "2x人像")
+                }
+                val matchesPreset = zoomStops.any { abs(zoomRatio - it.first) < 0.2f }
+
                 Row(
                     modifier = Modifier
                         .padding(bottom = 10.dp)
@@ -779,13 +841,8 @@ fun CameraScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    val zoomStops = buildList {
-                        if (minZoomRatio <= 0.7f) add(minZoomRatio to "0.6x")
-                        add(1.0f to "1x")
-                        add(2.0f to "2x人像")
-                    }
                     zoomStops.forEach { (ratio, label) ->
-                        val isActive = kotlin.math.abs(zoomRatio - ratio) < 0.25f
+                        val isActive = abs(zoomRatio - ratio) < 0.2f
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(14.dp))
@@ -801,6 +858,21 @@ fun CameraScreen(
                             )
                         }
                     }
+                    if (!matchesPreset) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(DokaGold)
+                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = "${"%.1f".format(zoomRatio)}x",
+                                color = Color.Black,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
                 }
             }
 
@@ -808,7 +880,8 @@ fun CameraScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(Color(0xCC0D0D10))
-                    .padding(top = 12.dp, bottom = 30.dp),
+                    .navigationBarsPadding()
+                    .padding(top = 12.dp, bottom = 18.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 // Film Preset Quick Strip
@@ -955,6 +1028,7 @@ fun CameraScreen(
     if (showSettings) {
         SettingsSheet(
             settings = settings,
+            deepSeekClient = deepSeekClient,
             onDismiss = { showSettings = false },
             onSave = onUpdateSettings
         )
@@ -994,27 +1068,55 @@ private fun TopPillToggle(
 
 private fun mapFaceBoxToPortraitDisplay(
     box: NormalizedFaceBox,
-    surfaceRotation: Int
+    surfaceRotation: Int,
+    isFrontCamera: Boolean
 ): NormalizedFaceBox {
     return when (surfaceRotation) {
-        Surface.ROTATION_90 -> NormalizedFaceBox(
-            left = (1f - box.bottom).coerceIn(0f, 1f),
-            top = box.left.coerceIn(0f, 1f),
-            right = (1f - box.top).coerceIn(0f, 1f),
-            bottom = box.right.coerceIn(0f, 1f)
-        )
-        Surface.ROTATION_270 -> NormalizedFaceBox(
-            left = box.top.coerceIn(0f, 1f),
-            top = (1f - box.right).coerceIn(0f, 1f),
-            right = box.bottom.coerceIn(0f, 1f),
-            bottom = (1f - box.left).coerceIn(0f, 1f)
-        )
-        Surface.ROTATION_180 -> NormalizedFaceBox(
-            left = (1f - box.right).coerceIn(0f, 1f),
-            top = (1f - box.bottom).coerceIn(0f, 1f),
-            right = (1f - box.left).coerceIn(0f, 1f),
-            bottom = (1f - box.top).coerceIn(0f, 1f)
-        )
+        Surface.ROTATION_90 -> if (isFrontCamera) {
+            NormalizedFaceBox(
+                left = (1f - box.bottom).coerceIn(0f, 1f),
+                top = (1f - box.right).coerceIn(0f, 1f),
+                right = (1f - box.top).coerceIn(0f, 1f),
+                bottom = (1f - box.left).coerceIn(0f, 1f)
+            )
+        } else {
+            NormalizedFaceBox(
+                left = (1f - box.bottom).coerceIn(0f, 1f),
+                top = box.left.coerceIn(0f, 1f),
+                right = (1f - box.top).coerceIn(0f, 1f),
+                bottom = box.right.coerceIn(0f, 1f)
+            )
+        }
+        Surface.ROTATION_270 -> if (isFrontCamera) {
+            NormalizedFaceBox(
+                left = box.top.coerceIn(0f, 1f),
+                top = box.left.coerceIn(0f, 1f),
+                right = box.bottom.coerceIn(0f, 1f),
+                bottom = box.right.coerceIn(0f, 1f)
+            )
+        } else {
+            NormalizedFaceBox(
+                left = box.top.coerceIn(0f, 1f),
+                top = (1f - box.right).coerceIn(0f, 1f),
+                right = box.bottom.coerceIn(0f, 1f),
+                bottom = (1f - box.left).coerceIn(0f, 1f)
+            )
+        }
+        Surface.ROTATION_180 -> if (isFrontCamera) {
+            NormalizedFaceBox(
+                left = box.left.coerceIn(0f, 1f),
+                top = (1f - box.bottom).coerceIn(0f, 1f),
+                right = box.right.coerceIn(0f, 1f),
+                bottom = (1f - box.top).coerceIn(0f, 1f)
+            )
+        } else {
+            NormalizedFaceBox(
+                left = (1f - box.right).coerceIn(0f, 1f),
+                top = (1f - box.bottom).coerceIn(0f, 1f),
+                right = (1f - box.left).coerceIn(0f, 1f),
+                bottom = (1f - box.top).coerceIn(0f, 1f)
+            )
+        }
         else -> box
     }
 }

@@ -52,6 +52,47 @@ class DeepSeekClient {
         }
     """.trimIndent()
 
+    suspend fun testConnection(settings: AppSettings): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        if (settings.apiKey.isBlank()) {
+            return@withContext false to "请先填写 API Key"
+        }
+        try {
+            val modelId = settings.modelName.ifBlank { "deepseek-flash" }
+            val messages = JSONArray().apply {
+                put(JSONObject().apply {
+                    put("role", "user")
+                    put("content", "回复OK")
+                })
+            }
+            val payload = JSONObject().apply {
+                put("model", modelId)
+                put("messages", messages)
+                put("max_tokens", 16)
+                if (modelId.contains("deepseek", ignoreCase = true)) {
+                    put("thinking", JSONObject().put("type", "disabled"))
+                    put("reasoning_effort", "none")
+                }
+            }
+            val url = "${settings.baseUrl.trimEnd('/')}/chat/completions"
+            val request = Request.Builder()
+                .url(url)
+                .addHeader("Authorization", "Bearer ${settings.apiKey.trim()}")
+                .addHeader("Content-Type", "application/json")
+                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            httpClient.newCall(request).execute().use { response ->
+                val bodyStr = response.body?.string().orEmpty()
+                if (response.isSuccessful) {
+                    true to "连接成功（$modelId 已就绪）"
+                } else {
+                    false to parseApiError(bodyStr, response.code)
+                }
+            }
+        } catch (e: Exception) {
+            false to "连接失败：${e.localizedMessage?.take(36) ?: "请检查网络"}"
+        }
+    }
+
     suspend fun analyzeFrame(
         frameBitmap: Bitmap,
         settings: AppSettings,

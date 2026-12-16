@@ -6,7 +6,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -14,11 +16,13 @@ import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
@@ -31,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,7 +45,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.dokaai.camera.ai.DeepSeekClient
 import com.dokaai.camera.model.AppSettings
+import kotlinx.coroutines.launch
 
 private val GoldAccent = Color(0xFFF5B841)
 private val SheetBg = Color(0xFF16161A)
@@ -49,12 +56,16 @@ private val SheetBg = Color(0xFF16161A)
 @Composable
 fun SettingsSheet(
     settings: AppSettings,
+    deepSeekClient: DeepSeekClient,
     onDismiss: () -> Unit,
     onSave: (AppSettings) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
     var draft by remember(settings) { mutableStateOf(settings) }
     var showKey by remember { mutableStateOf(false) }
+    var isTestingApi by remember { mutableStateOf(false) }
+    var testStatus by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -66,8 +77,9 @@ fun SettingsSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
-                .padding(bottom = 32.dp),
+                .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Text(
@@ -96,7 +108,10 @@ fun SettingsSheet(
 
             OutlinedTextField(
                 value = draft.apiKey,
-                onValueChange = { draft = draft.copy(apiKey = it) },
+                onValueChange = {
+                    draft = draft.copy(apiKey = it)
+                    testStatus = null
+                },
                 label = { Text("DeepSeek API Key (sk-...)") },
                 singleLine = true,
                 visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
@@ -115,7 +130,10 @@ fun SettingsSheet(
 
             OutlinedTextField(
                 value = draft.modelName,
-                onValueChange = { draft = draft.copy(modelName = it) },
+                onValueChange = {
+                    draft = draft.copy(modelName = it)
+                    testStatus = null
+                },
                 label = { Text("视觉模型名称 (默认 deepseek-flash)") },
                 singleLine = true,
                 colors = fieldColors,
@@ -124,12 +142,53 @@ fun SettingsSheet(
 
             OutlinedTextField(
                 value = draft.baseUrl,
-                onValueChange = { draft = draft.copy(baseUrl = it) },
+                onValueChange = {
+                    draft = draft.copy(baseUrl = it)
+                    testStatus = null
+                },
                 label = { Text("API Base URL") },
                 singleLine = true,
                 colors = fieldColors,
                 modifier = Modifier.fillMaxWidth()
             )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                OutlinedButton(
+                    enabled = !isTestingApi,
+                    onClick = {
+                        scope.launch {
+                            isTestingApi = true
+                            testStatus = null
+                            testStatus = deepSeekClient.testConnection(draft)
+                            isTestingApi = false
+                        }
+                    },
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = GoldAccent)
+                ) {
+                    if (isTestingApi) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            color = GoldAccent,
+                            strokeWidth = 2.dp
+                        )
+                    } else {
+                        Text("测试 API 连接", fontSize = 13.sp)
+                    }
+                }
+
+                testStatus?.let { (ok, msg) ->
+                    Text(
+                        text = if (ok) "✅ $msg" else "❌ $msg",
+                        color = if (ok) Color(0xFF4ADE80) else Color(0xFFF87171),
+                        fontSize = 12.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
 
             HorizontalDivider(color = Color(0xFF2A2A32))
 
@@ -142,7 +201,7 @@ fun SettingsSheet(
 
             SettingSwitchRow(
                 title = "开启 AI 实时指导",
-                subtitle = "定时抽帧给 DeepSeek 分析构图、显高机位与姿势",
+                subtitle = "定时抽帧给 DeepSeek 分析构图、机位与姿势",
                 checked = draft.aiGuideEnabled,
                 onCheckedChange = { draft = draft.copy(aiGuideEnabled = it) }
             )
