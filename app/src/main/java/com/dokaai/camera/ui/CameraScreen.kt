@@ -291,7 +291,9 @@ fun CameraScreen(
                                 frameBitmap = uprightBitmap,
                                 settings = curSettings,
                                 rollDegrees = latestMotion.rollDegrees,
-                                faceCount = faceBoxes.size
+                                pitchDegrees = latestMotion.pitchDegrees,
+                                faces = faceBoxes,
+                                previousTip = if (latestGuidance.errorMessage == null) latestGuidance.tip else ""
                             )
                             guidance = result
 

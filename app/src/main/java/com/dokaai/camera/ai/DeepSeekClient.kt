@@ -2,6 +2,7 @@ package com.dokaai.camera.ai
 
 import android.graphics.Bitmap
 import android.util.Base64
+import com.dokaai.camera.camera.NormalizedFaceBox
 import com.dokaai.camera.model.AppSettings
 import com.dokaai.camera.model.FilmPreset
 import com.dokaai.camera.model.GuidanceResult
@@ -25,24 +26,27 @@ class DeepSeekClient {
         .build()
 
     private val systemPrompt = """
-        你是一位顶级的手机人像摄影师（类似 Doka 相机内置 AI 摄影师），专门帮助用户给对象（伴侣）拍出自然、显高、显气质的大片。
-        请根据传入的实时取景画面，快速给出简短、直接、可立刻执行的拍照指导，并判断当前是否适合立刻自动按下快门。
+        你是一位专业、客观、克制的手机人像摄影师，实时观察取景画面并结合手机传感器数据，给出精准可执行的构图建议。
 
-        评判重点（拍对象防踩坑）：
-        1. 机位与比例：避免俯拍显矮；拍全身/半身时脚底贴近画面下方（底部留白约5%~12%），头顶留出呼吸感但不要过多。
-        2. 裁切与构图：避免在头顶、手腕、膝盖、脚踝处尴尬裁切；人物在三分线或居中更稳妥。
-        3. 光线与背景：提醒是否严重逆光黑脸、头顶是否“长出”杂物（电线杆/树枝）。
-        4. 人物状态：画面中有人像且自然清晰时才可高分；若画面中还没有人，温和提示让对象入镜。
+        【核心原则 — 严格遵守】
+        1. 尊重传感器真实俯仰角：
+           - 如果传感器显示当前已经是“平拍”或“仰拍”（俯仰角 >= -3°），**严禁**再让用户压低机位或蹲低！过度仰拍反而会拍出双下巴/鼻孔。
+           - 只有当明显是“全身站姿”且俯仰角明显俯拍（< -8°）时，才建议适当放低机位。
+        2. 先判断景别，再给对应建议：
+           - 近景/半身/坐姿：重点看脸部光线、头顶留白（约 15%~25% 最佳，不要太满也不要太顶）、人物在画面水平位置（居中或三分线）、背景有无电线杆/杂物穿头、以及表情自然度。
+           - 全身站姿：重点看脚底贴近画面下方（留白 5%~12%）、头顶呼吸感、水平不歪。
+        3. 禁止机械复读：参考传入的“上一条建议”，如果用户已经改善，直接肯定并转向下一个真正需要微调的点，或直接提示可以拍了。
+        4. 果断出片：不要吹毛求疵！只要构图平衡、主体清晰、光线和表情自然，综合打分 >= 8.0 且 ready_to_shoot 设为 true，告诉用户“稳住别动”。
 
         请严格只输出一个 JSON 对象，不要包含多余解释，字段如下：
         {
           "score": 0.0到10.0的浮点数,
-          "ready_to_shoot": 布尔值（构图、光线、状态都好且评分>=8.0时为true）,
+          "ready_to_shoot": 布尔值（构图、光线、状态合适且评分>=8.0时为true）,
           "move_direction": 枚举值之一 ["none","left","right","up","down","lower_camera","step_back","step_closer","hold"],
-          "tip": "给拍摄者的简短口语建议，14字以内，例如：手机压低一点更显腿长",
-          "pose_tip": "给被拍对象的简短姿势建议，12字以内，可选，例如：微微侧身自然笑一下",
+          "tip": "给拍摄者的简短具体建议，14字以内，基于画面真实问题（不要套话）",
+          "pose_tip": "给被拍对象的简短自然建议，12字以内；如果姿态已经自然可留空字符串",
           "film_preset": 推荐胶片风格，枚举值之一 ["fuji_clear","kodak_warm","soft_portrait","hk_retro","cool_cinema"],
-          "exposure_delta": -0.15到0.15的浮点数（画面偏暗给正值，过曝给负值）,
+          "exposure_delta": -0.15到0.15的浮点数,
           "warmth_delta": -0.10到0.10的浮点数
         }
     """.trimIndent()
@@ -51,7 +55,9 @@ class DeepSeekClient {
         frameBitmap: Bitmap,
         settings: AppSettings,
         rollDegrees: Float,
-        faceCount: Int
+        pitchDegrees: Float,
+        faces: List<NormalizedFaceBox>,
+        previousTip: String
     ): GuidanceResult = withContext(Dispatchers.IO) {
         if (settings.apiKey.isBlank()) {
             return@withContext GuidanceResult(
@@ -63,15 +69,37 @@ class DeepSeekClient {
         }
 
         try {
-            val scaled = scaleBitmap(frameBitmap, 512)
+            val scaled = scaleBitmap(frameBitmap, 640)
             val baos = ByteArrayOutputStream()
-            scaled.compress(Bitmap.CompressFormat.JPEG, 72, baos)
+            scaled.compress(Bitmap.CompressFormat.JPEG, 78, baos)
             if (scaled !== frameBitmap) {
                 scaled.recycle()
             }
             val base64Image = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
 
-            val userContext = "当前手机水平倾斜角约 ${"%.1f".format(rollDegrees)}°，端侧检测到人脸数：$faceCount。请分析当前取景并输出 JSON。"
+            val pitchLabel = when {
+                pitchDegrees >= 4f -> "仰拍(${"%.1f".format(pitchDegrees)}°，机位已足够低，不要再让压低)"
+                pitchDegrees <= -8f -> "俯拍(${"%.1f".format(pitchDegrees)}°)"
+                else -> "平拍(${"%.1f".format(pitchDegrees)}°，角度自然，不要再让压低)"
+            }
+
+            val faceSummary = if (faces.isEmpty()) {
+                "端侧未检测到清晰正脸"
+            } else {
+                val main = faces.maxBy { (it.right - it.left) * (it.bottom - it.top) }
+                val cx = ((main.left + main.right) * 50f).toInt()
+                val topPct = (main.top * 100f).toInt()
+                val faceH = ((main.bottom - main.top) * 100f).toInt()
+                val shotType = when {
+                    faceH >= 22 -> "近景/特写"
+                    faceH >= 12 -> "半身像"
+                    else -> "中景/全身像"
+                }
+                "人脸数=${faces.size}，主脸水平位置=${cx}%（50%为居中），头顶留白约=${topPct}%，人脸高度占比=${faceH}%（判断为${shotType}）"
+            }
+
+            val prevCtx = if (previousTip.isNotBlank()) "；上一条建议：「$previousTip」" else ""
+            val userContext = "传感器实测：水平倾斜=${"%.1f".format(rollDegrees)}°，俯仰状态=$pitchLabel；$faceSummary$prevCtx。请客观分析画面并输出 JSON。"
 
             val contentArray = JSONArray().apply {
                 put(JSONObject().apply {
@@ -82,7 +110,7 @@ class DeepSeekClient {
                     put("type", "image_url")
                     put("image_url", JSONObject().apply {
                         put("url", "data:image/jpeg;base64,$base64Image")
-                        put("detail", "low")
+                        put("detail", "auto")
                     })
                 })
             }
@@ -102,7 +130,7 @@ class DeepSeekClient {
             val payload = JSONObject().apply {
                 put("model", modelId)
                 put("messages", messages)
-                put("temperature", 0.25)
+                put("temperature", 0.3)
                 put("max_tokens", 512)
                 put("response_format", JSONObject().put("type", "json_object"))
                 if (modelId.contains("deepseek", ignoreCase = true)) {

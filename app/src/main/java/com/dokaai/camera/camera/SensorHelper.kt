@@ -10,7 +10,8 @@ import kotlin.math.atan2
 import kotlin.math.sqrt
 
 data class DeviceMotionState(
-    val rollDegrees: Float = 0f,     // 0 = perfectly level in portrait
+    val rollDegrees: Float = 0f,     // 0 = perfectly level left-right in portrait
+    val pitchDegrees: Float = 0f,    // >0 = tilted UP (仰拍), <0 = tilted DOWN (俯拍), ~0 = level (平拍)
     val isLevel: Boolean = true,     // within +-2.5 degrees
     val isSteady: Boolean = true     // low linear acceleration jitter
 )
@@ -60,13 +61,26 @@ class SensorHelper(
         if (now - lastEmitMs < 60L) return
         lastEmitMs = now
 
-        // In portrait, gravity points along +Y; roll is angle from +Y in X-Y plane
+        // In portrait, gravity points along +Y; roll is X-Y tilt
         val rollRad = atan2(smoothX.toDouble(), smoothY.toDouble())
         val rollDeg = Math.toDegrees(rollRad).toFloat().coerceIn(-45f, 45f)
+
+        // When rear camera tilts UP (仰拍), phone top leans toward user -> +Z faces down -> smoothZ < 0
+        // So pitch = -atan2(smoothZ, smoothY): positive = 仰拍, negative = 俯拍
+        val pitchRad = atan2((-smoothZ).toDouble(), smoothY.toDouble())
+        val pitchDeg = Math.toDegrees(pitchRad).toFloat().coerceIn(-60f, 60f)
+
         val isLevel = abs(rollDeg) <= 2.5f
         val isSteady = jitterEma < 0.45f
 
-        onUpdate(DeviceMotionState(rollDegrees = rollDeg, isLevel = isLevel, isSteady = isSteady))
+        onUpdate(
+            DeviceMotionState(
+                rollDegrees = rollDeg,
+                pitchDegrees = pitchDeg,
+                isLevel = isLevel,
+                isSteady = isSteady
+            )
+        )
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
