@@ -12,9 +12,15 @@ class VoiceCoach(context: Context) : TextToSpeech.OnInitListener {
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
-            val res = tts?.setLanguage(Locale.SIMPLIFIED_CHINESE)
-            ready = res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED
+            val res1 = tts?.setLanguage(Locale.SIMPLIFIED_CHINESE)
+            if (res1 == TextToSpeech.LANG_MISSING_DATA || res1 == TextToSpeech.LANG_NOT_SUPPORTED) {
+                val res2 = tts?.setLanguage(Locale.CHINESE)
+                if (res2 == TextToSpeech.LANG_MISSING_DATA || res2 == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    tts?.setLanguage(Locale.getDefault())
+                }
+            }
             tts?.setSpeechRate(1.12f)
+            ready = true
         }
     }
 

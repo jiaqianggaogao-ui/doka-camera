@@ -82,6 +82,7 @@ class DeepSeekClient {
                     put("type", "image_url")
                     put("image_url", JSONObject().apply {
                         put("url", "data:image/jpeg;base64,$base64Image")
+                        put("detail", "low")
                     })
                 })
             }
@@ -97,12 +98,17 @@ class DeepSeekClient {
                 })
             }
 
+            val modelId = settings.modelName.ifBlank { "deepseek-flash" }
             val payload = JSONObject().apply {
-                put("model", settings.modelName.ifBlank { "deepseek-flash" })
+                put("model", modelId)
                 put("messages", messages)
                 put("temperature", 0.25)
-                put("max_tokens", 240)
+                put("max_tokens", 512)
                 put("response_format", JSONObject().put("type", "json_object"))
+                if (modelId.contains("deepseek", ignoreCase = true)) {
+                    put("thinking", JSONObject().put("type", "disabled"))
+                    put("reasoning_effort", "none")
+                }
             }
 
             val url = "${settings.baseUrl.trimEnd('/')}/chat/completions"
@@ -126,13 +132,24 @@ class DeepSeekClient {
                 }
 
                 val root = JSONObject(bodyStr)
-                val content = root
+                val messageObj = root
                     .getJSONArray("choices")
                     .getJSONObject(0)
                     .getJSONObject("message")
-                    .getString("content")
+                val content = messageObj.optString("content", "").trim()
+                val rawText = content.ifBlank {
+                    messageObj.optString("reasoning_content", "").trim()
+                }
+                if (rawText.isBlank()) {
+                    return@withContext GuidanceResult(
+                        score = 0f,
+                        readyToShoot = false,
+                        tip = "AI 返回内容为空，请重试",
+                        errorMessage = "Empty content"
+                    )
+                }
 
-                parseGuidanceJson(content, settings.autoShootMinScore)
+                parseGuidanceJson(rawText, settings.autoShootMinScore)
             }
         } catch (e: Exception) {
             GuidanceResult(
