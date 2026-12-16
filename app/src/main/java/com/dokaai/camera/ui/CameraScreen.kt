@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.view.Surface
 import android.widget.Toast
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
@@ -18,6 +19,7 @@ import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -76,6 +78,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -168,12 +171,18 @@ fun CameraScreen(
     val latestLensFacing by rememberUpdatedState(lensFacing)
 
     var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
+    var imageAnalysis by remember { mutableStateOf<ImageAnalysis?>(null) }
     var cameraControl by remember { mutableStateOf<androidx.camera.core.CameraControl?>(null) }
     val previewView = remember {
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
         }
     }
+
+    val uiAngle by animateFloatAsState(
+        targetValue = motionState.uiRotationDegrees,
+        label = "uiRotation"
+    )
 
     // Auto-clear focus ring after 1.1s
     LaunchedEffect(focusTapPoint) {
@@ -186,6 +195,12 @@ fun CameraScreen(
     // Keep flashMode synced to ImageCapture
     LaunchedEffect(flashMode, imageCapture) {
         imageCapture?.flashMode = flashMode
+    }
+
+    // Seamlessly update capture & analysis rotation when user rotates phone to landscape/portrait
+    LaunchedEffect(motionState.surfaceRotation, imageCapture, imageAnalysis) {
+        imageCapture?.targetRotation = motionState.surfaceRotation
+        imageAnalysis?.targetRotation = motionState.surfaceRotation
     }
 
     // Sensor lifecycle
@@ -283,7 +298,9 @@ fun CameraScreen(
 
             val analyzer = ImageAnalysis.Builder()
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .setTargetRotation(latestMotion.surfaceRotation)
                 .build()
+            imageAnalysis = analyzer
 
             analyzer.setAnalyzer(cameraExecutor) { imageProxy ->
                 val now = System.currentTimeMillis()
@@ -321,7 +338,9 @@ fun CameraScreen(
                     return@setAnalyzer
                 }
 
-                frameAspect = uprightBitmap.width.toFloat() / uprightBitmap.height.toFloat().coerceAtLeast(1f)
+                val minSide = minOf(uprightBitmap.width, uprightBitmap.height).toFloat().coerceAtLeast(1f)
+                val maxSide = maxOf(uprightBitmap.width, uprightBitmap.height).toFloat().coerceAtLeast(1f)
+                frameAspect = minSide / maxSide
 
                 if (needFace) {
                     lastFaceCallMs = now
@@ -345,6 +364,7 @@ fun CameraScreen(
                                 settings = curSettings,
                                 rollDegrees = latestMotion.rollDegrees,
                                 pitchDegrees = latestMotion.pitchDegrees,
+                                isLandscape = latestMotion.isLandscape,
                                 faces = faceBoxes,
                                 previousTip = if (latestGuidance.errorMessage == null) latestGuidance.tip else ""
                             )
@@ -456,12 +476,13 @@ fun CameraScreen(
             val offsetX = (w - drawnW) / 2f
             val offsetY = (h - drawnH) / 2f
 
-            // Face tracking corner brackets (pixel-accurate on 20:9 Xiaomi screens)
-            faceBoxes.forEach { box ->
-                val l = offsetX + box.left * drawnW
-                val t = offsetY + box.top * drawnH
-                val r = offsetX + box.right * drawnW
-                val b = offsetY + box.bottom * drawnH
+            // Face tracking corner brackets (accurate in both portrait and landscape)
+            faceBoxes.forEach { rawBox ->
+                val mapped = mapFaceBoxToPortraitDisplay(rawBox, motionState.surfaceRotation)
+                val l = offsetX + mapped.left * drawnW
+                val t = offsetY + mapped.top * drawnH
+                val r = offsetX + mapped.right * drawnW
+                val b = offsetY + mapped.bottom * drawnH
                 val corner = ((r - l) * 0.22f).coerceIn(14f, 40f)
                 val color = if (guidance.readyToShoot) DokaGreen else DokaGold
                 val sw = 3.5f
@@ -486,12 +507,13 @@ fun CameraScreen(
                 )
             }
 
-            // Center Electronic Level Bar
+            // Center Electronic Level Bar (rotates seamlessly with portrait/landscape!)
             val cx = w / 2f
             val cy = h * 0.50f
             val barHalf = 46f
             val levelColor = if (motionState.isLevel) DokaGreen else Color.White.copy(alpha = 0.65f)
-            val rad = Math.toRadians((-motionState.rollDegrees).toDouble())
+            val baseRad = Math.toRadians(uiAngle.toDouble())
+            val rad = Math.toRadians((uiAngle - motionState.rollDegrees).toDouble())
             val dx = (cos(rad) * barHalf).toFloat()
             val dy = (sin(rad) * barHalf).toFloat()
             drawLine(
@@ -501,8 +523,12 @@ fun CameraScreen(
                 strokeWidth = if (motionState.isLevel) 4f else 2.5f,
                 cap = StrokeCap.Round
             )
-            drawLine(Color.White.copy(alpha = 0.45f), Offset(cx - barHalf - 16f, cy), Offset(cx - barHalf - 6f, cy), 2f)
-            drawLine(Color.White.copy(alpha = 0.45f), Offset(cx + barHalf + 6f, cy), Offset(cx + barHalf + 16f, cy), 2f)
+            val bx1 = (cos(baseRad) * (barHalf + 6f)).toFloat()
+            val by1 = (sin(baseRad) * (barHalf + 6f)).toFloat()
+            val bx2 = (cos(baseRad) * (barHalf + 16f)).toFloat()
+            val by2 = (sin(baseRad) * (barHalf + 16f)).toFloat()
+            drawLine(Color.White.copy(alpha = 0.45f), Offset(cx - bx2, cy - by2), Offset(cx - bx1, cy - by1), 2f)
+            drawLine(Color.White.copy(alpha = 0.45f), Offset(cx + bx1, cy + by1), Offset(cx + bx2, cy + by2), 2f)
         }
 
         // Shutter flash animation
@@ -565,7 +591,7 @@ fun CameraScreen(
                             },
                             contentDescription = "闪光灯",
                             tint = if (flashMode == ImageCapture.FLASH_MODE_OFF) Color.White else DokaGold,
-                            modifier = Modifier.size(19.dp)
+                            modifier = Modifier.size(19.dp).graphicsLayer { rotationZ = uiAngle }
                         )
                     }
 
@@ -580,7 +606,7 @@ fun CameraScreen(
                             imageVector = if (settings.voiceEnabled) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
                             contentDescription = "语音提示开关",
                             tint = if (settings.voiceEnabled) DokaGold else Color.White,
-                            modifier = Modifier.size(19.dp)
+                            modifier = Modifier.size(19.dp).graphicsLayer { rotationZ = uiAngle }
                         )
                     }
 
@@ -601,7 +627,7 @@ fun CameraScreen(
                             imageVector = Icons.Default.Cameraswitch,
                             contentDescription = "切换前后镜头",
                             tint = Color.White,
-                            modifier = Modifier.size(19.dp)
+                            modifier = Modifier.size(19.dp).graphicsLayer { rotationZ = uiAngle }
                         )
                     }
 
@@ -616,7 +642,7 @@ fun CameraScreen(
                             imageVector = Icons.Default.Settings,
                             contentDescription = "设置",
                             tint = Color.White,
-                            modifier = Modifier.size(19.dp)
+                            modifier = Modifier.size(19.dp).graphicsLayer { rotationZ = uiAngle }
                         )
                     }
                 }
@@ -712,17 +738,18 @@ fun CameraScreen(
                         }
                         Text(text = activeFilmName, color = Color(0xFFB5B5C0), fontSize = 11.sp)
 
+                        val orientHint = if (motionState.isLandscape) "横屏" else "竖屏"
                         val pitchHint = when {
                             motionState.pitchDegrees >= 4f -> "仰拍"
                             motionState.pitchDegrees <= -8f -> "俯拍"
                             else -> "平拍"
                         }
                         val statusText = if (!motionState.isSteady) {
-                            "请拿稳手机"
+                            "$orientHint · 请拿稳手机"
                         } else if (motionState.isLevel) {
-                            "$pitchHint · 水平对齐"
+                            "$orientHint · $pitchHint · 水平对齐"
                         } else {
-                            "$pitchHint · 倾斜 ${"%.0f".format(motionState.rollDegrees)}°"
+                            "$orientHint · $pitchHint · 倾斜 ${"%.0f".format(motionState.rollDegrees)}°"
                         }
                         Text(
                             text = statusText,
@@ -823,6 +850,7 @@ fun CameraScreen(
                     Box(
                         modifier = Modifier
                             .size(52.dp)
+                            .graphicsLayer { rotationZ = uiAngle }
                             .clip(RoundedCornerShape(12.dp))
                             .background(Color(0xFF23232A))
                             .border(1.dp, Color(0xFF3E3E48), RoundedCornerShape(12.dp))
@@ -877,6 +905,7 @@ fun CameraScreen(
                     Column(
                         modifier = Modifier
                             .width(52.dp)
+                            .graphicsLayer { rotationZ = uiAngle }
                             .clip(RoundedCornerShape(12.dp))
                             .background(if (settings.beautyStrength > 0.05f) DokaGold.copy(alpha = 0.2f) else Color(0xFF23232A))
                             .border(
@@ -960,6 +989,33 @@ private fun TopPillToggle(
             fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold
         )
+    }
+}
+
+private fun mapFaceBoxToPortraitDisplay(
+    box: NormalizedFaceBox,
+    surfaceRotation: Int
+): NormalizedFaceBox {
+    return when (surfaceRotation) {
+        Surface.ROTATION_90 -> NormalizedFaceBox(
+            left = (1f - box.bottom).coerceIn(0f, 1f),
+            top = box.left.coerceIn(0f, 1f),
+            right = (1f - box.top).coerceIn(0f, 1f),
+            bottom = box.right.coerceIn(0f, 1f)
+        )
+        Surface.ROTATION_270 -> NormalizedFaceBox(
+            left = box.top.coerceIn(0f, 1f),
+            top = (1f - box.right).coerceIn(0f, 1f),
+            right = box.bottom.coerceIn(0f, 1f),
+            bottom = (1f - box.left).coerceIn(0f, 1f)
+        )
+        Surface.ROTATION_180 -> NormalizedFaceBox(
+            left = (1f - box.right).coerceIn(0f, 1f),
+            top = (1f - box.bottom).coerceIn(0f, 1f),
+            right = (1f - box.left).coerceIn(0f, 1f),
+            bottom = (1f - box.top).coerceIn(0f, 1f)
+        )
+        else -> box
     }
 }
 

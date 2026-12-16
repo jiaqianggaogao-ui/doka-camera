@@ -32,7 +32,8 @@ class DeepSeekClient {
         1. 尊重传感器真实俯仰角：
            - 如果传感器显示当前已经是“平拍”或“仰拍”（俯仰角 >= -3°），**严禁**再让用户压低机位或蹲低！过度仰拍反而会拍出双下巴/鼻孔。
            - 只有当明显是“全身站姿”且俯仰角明显俯拍（< -8°）时，才建议适当放低机位。
-        2. 先判断景别，再给对应建议：
+        2. 先判断景别与横竖屏，再给对应建议：
+           - 横屏拍摄：更适合环境人像与电影感构图，可将人物放在左右三分线处，给视线方向留出空间。
            - 近景/半身/坐姿：重点看脸部光线、头顶留白（约 15%~25% 最佳，不要太满也不要太顶）、人物在画面水平位置（居中或三分线）、背景有无电线杆/杂物穿头、以及表情自然度。
            - 全身站姿：重点看脚底贴近画面下方（留白 5%~12%）、头顶呼吸感、水平不歪。
         3. 禁止机械复读：参考传入的“上一条建议”，如果用户已经改善，直接肯定并转向下一个真正需要微调的点，或直接提示可以拍了。
@@ -56,6 +57,7 @@ class DeepSeekClient {
         settings: AppSettings,
         rollDegrees: Float,
         pitchDegrees: Float,
+        isLandscape: Boolean,
         faces: List<NormalizedFaceBox>,
         previousTip: String
     ): GuidanceResult = withContext(Dispatchers.IO) {
@@ -98,8 +100,9 @@ class DeepSeekClient {
                 "人脸数=${faces.size}，主脸水平位置=${cx}%（50%为居中），头顶留白约=${topPct}%，人脸高度占比=${faceH}%（判断为${shotType}）"
             }
 
+            val orientLabel = if (isLandscape) "横屏拍摄" else "竖屏拍摄"
             val prevCtx = if (previousTip.isNotBlank()) "；上一条建议：「$previousTip」" else ""
-            val userContext = "传感器实测：水平倾斜=${"%.1f".format(rollDegrees)}°，俯仰状态=$pitchLabel；$faceSummary$prevCtx。请客观分析画面并输出 JSON。"
+            val userContext = "传感器实测：${orientLabel}，水平倾斜=${"%.1f".format(rollDegrees)}°，俯仰状态=$pitchLabel；$faceSummary$prevCtx。请客观分析画面并输出 JSON。"
 
             val contentArray = JSONArray().apply {
                 put(JSONObject().apply {
